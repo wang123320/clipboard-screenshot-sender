@@ -1,0 +1,12 @@
+{
+  "auto_send": true,
+  "paste_delay": 0.35,
+  "send_delay": 0.45,
+  "poll_interval_ms": 400,
+  "image_settle": 0.25,
+  "after_send_cooldown": 1.5,
+  "save_dir": "screenshots",
+  "input_click": null,
+  "target_process": "WorkBuddy-app.exe",
+  "target_title_hint": "WorkBuddy"
+}
