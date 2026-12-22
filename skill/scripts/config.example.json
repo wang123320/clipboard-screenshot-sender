@@ -1,5 +1,7 @@
 {
   "auto_send": true,
+  "batch_size": 5,
+  "batch_paste_delay": 0.55,
   "paste_delay": 0.35,
   "send_delay": 0.45,
   "save_dir": "screenshots",
