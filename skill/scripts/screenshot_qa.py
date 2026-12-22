@@ -1,11 +1,13 @@
-"""桌面悬浮按钮 → 鼠标圈选截图 → 自动粘贴发送到 WorkBuddy（全程不用键盘）。
+"""桌面悬浮按钮 → 鼠标圈选截图 → 攒满 N 张后一次性发送到 WorkBuddy（全程不用键盘）。
 
 工作方式：
-  1. 桌面右上角常驻一个浅色圆角悬浮按钮（可拖动位置）；
+  1. 桌面右上角常驻一个浅色圆角悬浮按钮（可拖动位置），按钮实时显示已攒张数；
   2. 左键点一下按钮：进入全屏半透明遮罩，按住鼠标左键圈选区域，松开即截图；
      （在任意窗口上双击：自动识别该窗口边界作为截图区域）
-  3. 截图自动写入剪贴板，激活 WorkBuddy 窗口、Ctrl+V 粘贴、回车发送。
-  4. 右键悬浮按钮：暂停/继续、校准输入框位置、退出。
+  3. 截图先进入缓冲，不立即发送；攒满 batch_size 张（默认 5 张）后，
+     依次写剪贴板 → Ctrl+V 追加到 WorkBuddy 输入框 → 最后一次回车发送。
+  4. 右键悬浮按钮：立即发送已攒截图、清空缓冲、设置每批张数、暂停/继续、
+     校准输入框位置、退出。
 
 识别与回答由当前 WorkBuddy 会话完成，不需要 API Key。
 """
@@ -29,12 +31,14 @@ APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "auto_send": True,          # True: 粘贴后自动回车发送；False: 只粘贴
-    "paste_delay": 0.35,        # 激活窗口后等待多久再粘贴（秒）
-    "send_delay": 0.45,         # 粘贴后等待多久按回车（秒）
-    "save_dir": "screenshots",  # 本地留档目录；"" 关闭
-    "input_click": None,        # 可选：输入框坐标 [x, y]
-    "button_x": None,           # 悬浮按钮位置（屏幕坐标）
+    "auto_send": True,            # True: 粘贴后自动回车发送；False: 只粘贴
+    "batch_size": 5,              # 攒满几张后自动发送（设为 1 即恢复单张即发）
+    "batch_paste_delay": 0.55,    # 批量粘贴时每张之间的间隔（秒）
+    "paste_delay": 0.35,          # 激活窗口后等待多久开始粘贴（秒）
+    "send_delay": 0.45,           # 最后一张粘贴后等待多久按回车（秒）
+    "save_dir": "screenshots",    # 本地留档目录；"" 关闭
+    "input_click": None,          # 可选：输入框坐标 [x, y]
+    "button_x": None,             # 悬浮按钮位置（屏幕坐标）
     "button_y": None,
     "target_process": "WorkBuddy-app.exe",
     "target_title_hint": "WorkBuddy",
@@ -160,10 +164,14 @@ STATE: dict[str, Any] = {
     "rect_id": None,
     "win_start": None,
     "pending_after_id": None,
+    "pending_images": [],          # 已截但未发送的缓冲图片
+    "lock": threading.Lock(),      # 保护缓冲队列
+    "button_canvas": None,
+    "button_label_id": None,
 }
 
 # 悬浮按钮外观（简约浅色卡片）
-BTN_W, BTN_H = 150, 46
+BTN_W, BTN_H = 182, 46
 BTN_BG = "#F4F7FB"
 BTN_EDGE = "#C7D2DE"
 BTN_TEXT = "#223042"
@@ -354,34 +362,114 @@ def image_to_clipboard(image: Image.Image) -> bool:
         user32.CloseClipboard()
 
 
-def deliver_image(image: Image.Image, cfg: dict[str, Any]) -> bool:
-    """把截图投递到 WorkBuddy。返回是否成功发出。"""
+def batch_size(cfg: dict[str, Any]) -> int:
+    try:
+        return max(1, min(20, int(cfg.get("batch_size", 5))))
+    except (TypeError, ValueError):
+        return 5
+
+
+def update_button_label(text: str | None = None) -> None:
+    """在主线程刷新悬浮按钮文字，显示缓冲进度。"""
+    root = STATE.get("root")
+    canvas = STATE.get("button_canvas")
+    label_id = STATE.get("button_label_id")
+    if root is None or canvas is None or label_id is None:
+        return
+    if text is None:
+        with STATE["lock"]:
+            count = len(STATE["pending_images"])
+        text = f"截图 {count}/{batch_size(STATE['cfg'])} → 发送"
+    try:
+        root.after(0, lambda: canvas.itemconfigure(label_id, text=text))
+    except Exception:
+        pass
+
+
+def deliver_images(images: list[Image.Image], cfg: dict[str, Any]) -> bool:
+    """把一组截图依次粘贴进 WorkBuddy 输入框，最后统一回车发送。"""
+    if not images:
+        return True
     hwnd = find_target_window(cfg)
     if not hwnd:
         print("[error] 没有找到 WorkBuddy 窗口，请确认它正在运行", flush=True)
         return False
-    saved = save_screenshot(image, cfg)
     try:
         focus_window(hwnd)
         click = cfg.get("input_click")
         if isinstance(click, list) and len(click) == 2:
             click_at(int(click[0]), int(click[1]))
         time.sleep(max(0.05, float(cfg.get("paste_delay", 0.35))))
-        send_paste()
+        gap = max(0.15, float(cfg.get("batch_paste_delay", 0.55)))
+        for idx, img in enumerate(images):
+            if not image_to_clipboard(img):
+                print(f"[error] 第 {idx + 1} 张写入剪贴板失败", file=sys.stderr, flush=True)
+                return False
+            time.sleep(0.08)
+            send_paste()
+            if idx < len(images) - 1:
+                time.sleep(gap)
         if cfg.get("auto_send", True):
             time.sleep(max(0.05, float(cfg.get("send_delay", 0.45))))
             key_tap(VK_RETURN)
-            print(f"[ok] 已发送截图到 WorkBuddy，留档={saved}", flush=True)
+            print(f"[ok] 已发送 {len(images)} 张截图到 WorkBuddy", flush=True)
         else:
-            print(f"[ok] 已粘贴截图（未回车），留档={saved}", flush=True)
+            print(f"[ok] 已粘贴 {len(images)} 张截图（未回车）", flush=True)
         return True
     except Exception as exc:
         print(f"[error] 投递失败: {exc}", file=sys.stderr, flush=True)
         return False
 
 
+def flush_pending(force: bool = False) -> bool:
+    """把缓冲中的截图一次性投递出去。force=True 时忽略张数阈值。"""
+    if STATE["busy"]:
+        return False
+    with STATE["lock"]:
+        count = len(STATE["pending_images"])
+        limit = batch_size(STATE["cfg"])
+        if count == 0 or (not force and count < limit):
+            return False
+        batch = list(STATE["pending_images"])
+        STATE["pending_images"].clear()
+    STATE["busy"] = True
+    update_button_label(f"发送中 {len(batch)} 张…")
+    try:
+        ok = deliver_images(batch, STATE["cfg"])
+        if not ok:
+            with STATE["lock"]:
+                STATE["pending_images"] = batch + STATE["pending_images"]
+            return False
+        return True
+    finally:
+        STATE["busy"] = False
+        update_button_label()
+
+
+def enqueue_image(image: Image.Image) -> None:
+    """把截图加入缓冲；攒满 batch_size 张时自动触发批量发送。"""
+    with STATE["lock"]:
+        STATE["pending_images"].append(image)
+        count = len(STATE["pending_images"])
+        limit = batch_size(STATE["cfg"])
+    if count < limit:
+        print(f"[buffer] 已攒 {count}/{limit} 张，暂不发送", flush=True)
+        update_button_label(f"截图 {count}/{limit} → 发送")
+        return
+    print(f"[buffer] 已攒满 {count}/{limit} 张，开始批量发送", flush=True)
+    flush_pending(force=True)
+
+
+def clear_pending() -> None:
+    with STATE["lock"]:
+        count = len(STATE["pending_images"])
+        STATE["pending_images"].clear()
+    print(f"[skip] 已清空缓冲中的 {count} 张截图", flush=True)
+    update_button_label()
+
+
 def capture_region(bbox: tuple[int, int, int, int]) -> None:
-    """截图 → 写剪贴板 → 投递（工作线程内执行，避免阻塞界面）"""
+    """截图 → 加入缓冲（攒满后在工作线程内批量投递）"""
     if STATE["busy"]:
         return
     STATE["busy"] = True
@@ -400,12 +488,11 @@ def capture_region(bbox: tuple[int, int, int, int]) -> None:
         if not isinstance(image, Image.Image):
             print("[error] 截图未返回图片", file=sys.stderr, flush=True)
             return
-        if not image_to_clipboard(image):
-            print("[error] 写入剪贴板失败", file=sys.stderr, flush=True)
-            return
-        deliver_image(image, STATE["cfg"])
+        # 截图成功即留档，即使稍后未发送也不丢
+        save_screenshot(image, STATE["cfg"])
     finally:
         STATE["busy"] = False
+    enqueue_image(image)
 
 
 def start_capture(bbox: tuple[int, int, int, int]) -> None:
@@ -483,8 +570,9 @@ def show_overlay() -> None:
     canvas = tk.Canvas(overlay, width=screen_w, height=screen_h, bg="#0B1220",
                        highlightthickness=0, cursor="crosshair")
     canvas.pack(fill="both", expand=True)
+    limit = batch_size(STATE["cfg"])
     canvas.create_text(screen_w // 2, 34,
-                       text="按住左键圈选截图区域   ·   双击窗口自动识别   ·   右键取消",
+                       text=f"按住左键圈选截图区域   ·   双击窗口自动识别   ·   攒满 {limit} 张自动发送   ·   右键取消",
                        fill="#FFFFFF", font=("Microsoft YaHei UI", 14))
     STATE["overlay"] = overlay
     STATE["canvas"] = canvas
@@ -604,11 +692,41 @@ def toggle_pause() -> None:
         root.title("截图发送（已暂停）" if STATE["paused"] else "截图发送")
 
 
+def set_batch_size(value: int) -> None:
+    STATE["cfg"]["batch_size"] = value
+    save_config(STATE["cfg"])
+    print(f"[config] 每批张数已设为 {value}", flush=True)
+    update_button_label()
+
+
 def show_button_menu(event: tk.Event) -> None:
     root = STATE["root"]
+    with STATE["lock"]:
+        count = len(STATE["pending_images"])
+    limit = batch_size(STATE["cfg"])
     menu = tk.Menu(root, tearoff=0)
-    menu.add_command(label="继续截图" if STATE["paused"] else "暂停截图", command=toggle_pause)
+    menu.add_command(
+        label=f"立即发送已攒 {count} 张" if count else "暂无待发截图",
+        state="normal" if count and not STATE["busy"] else "disabled",
+        command=lambda: threading.Thread(target=flush_pending, args=(True,), daemon=True).start(),
+    )
+    menu.add_command(
+        label=f"清空已攒 {count} 张" if count else "清空缓冲",
+        state="normal" if count and not STATE["busy"] else "disabled",
+        command=clear_pending,
+    )
     menu.add_separator()
+    sub = tk.Menu(menu, tearoff=0)
+    for value in (1, 3, 5, 8, 10):
+        sub.add_radiobutton(
+            label=f"每批 {value} 张",
+            variable=tk.IntVar(value=limit),
+            value=value,
+            command=lambda v=value: set_batch_size(v),
+        )
+    menu.add_cascade(label=f"每批张数（当前 {limit}）", menu=sub)
+    menu.add_separator()
+    menu.add_command(label="继续截图" if STATE["paused"] else "暂停截图", command=toggle_pause)
     menu.add_command(label="校准输入框位置", command=lambda: threading.Thread(
         target=calibrate_input, daemon=True).start())
     menu.add_separator()
@@ -649,8 +767,11 @@ def build_button(root: tk.Tk) -> None:
     canvas.create_polygon([18, 15, 21, 11, 26, 11, 29, 15],
                           outline=BTN_ACCENT, fill="")
     canvas.create_oval(21, 19, 26, 24, outline=BTN_ACCENT, width=2)
-    canvas.create_text(41, BTN_H // 2, anchor="w", text="截图 → 发送",
-                       fill=BTN_TEXT, font=("Microsoft YaHei UI", 12, "bold"))
+    label_id = canvas.create_text(41, BTN_H // 2, anchor="w",
+                                  text=f"截图 0/{batch_size(cfg)} → 发送",
+                                  fill=BTN_TEXT, font=("Microsoft YaHei UI", 12, "bold"))
+    STATE["button_canvas"] = canvas
+    STATE["button_label_id"] = label_id
 
     drag: dict[str, tuple[int, int] | bool] = {"offset": (0, 0), "moved": False}
 
@@ -691,8 +812,8 @@ def main() -> int:
     root.title("截图发送")
     STATE["root"] = root
     build_button(root)
-    print("桌面悬浮按钮已启动：左键点击 → 拖拽圈选 → 自动发送到 WorkBuddy。", flush=True)
-    print("双击目标窗口可自动识别边界；右键按钮可暂停/校准/退出。", flush=True)
+    print(f"桌面悬浮按钮已启动：左键点击 → 拖拽圈选 → 攒满 {batch_size(cfg)} 张自动发送到 WorkBuddy。", flush=True)
+    print("双击目标窗口可自动识别边界；右键按钮可立即发送/清空/调整每批张数/暂停/校准/退出。", flush=True)
     root.mainloop()
     cancel_overlay()
     return 0
