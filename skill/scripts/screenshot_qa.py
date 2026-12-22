@@ -1,8 +1,13 @@
-"""剪贴板图片自动发送到 WorkBuddy（后台常驻，无悬浮按钮）。
+"""桌面悬浮按钮 → 鼠标圈选截图 → 自动粘贴发送到 WorkBuddy（全程不用键盘）。
 
-工作方式是：你用任意截图工具（或复制）把图片放进剪贴板，本程序检测到
-剪贴板里出现新图片后，自动激活 WorkBuddy 窗口、粘贴并回车发送。
-托盘图标右键可以暂停/继续或退出。
+工作方式：
+  1. 桌面右上角常驻一个浅色圆角悬浮按钮（可拖动位置）；
+  2. 左键点一下按钮：进入全屏半透明遮罩，按住鼠标左键圈选区域，松开即截图；
+     （在任意窗口上双击：自动识别该窗口边界作为截图区域）
+  3. 截图自动写入剪贴板，激活 WorkBuddy 窗口、Ctrl+V 粘贴、回车发送。
+  4. 右键悬浮按钮：暂停/继续、校准输入框位置、退出。
+
+识别与回答由当前 WorkBuddy 会话完成，不需要 API Key。
 """
 from __future__ import annotations
 
@@ -12,6 +17,7 @@ import os
 import sys
 import threading
 import time
+import tkinter as tk
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
@@ -23,22 +29,19 @@ APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "auto_send": True,
-    "paste_delay": 0.35,
-    "send_delay": 0.45,
-    "poll_interval_ms": 400,
-    "image_settle": 0.25,
-    "after_send_cooldown": 1.5,
-    "save_dir": "screenshots",
-    "input_click": None,
+    "auto_send": True,          # True: 粘贴后自动回车发送；False: 只粘贴
+    "paste_delay": 0.35,        # 激活窗口后等待多久再粘贴（秒）
+    "send_delay": 0.45,         # 粘贴后等待多久按回车（秒）
+    "save_dir": "screenshots",  # 本地留档目录；"" 关闭
+    "input_click": None,        # 可选：输入框坐标 [x, y]
+    "button_x": None,           # 悬浮按钮位置（屏幕坐标）
+    "button_y": None,
     "target_process": "WorkBuddy-app.exe",
     "target_title_hint": "WorkBuddy",
 }
 
 # ---- Win32 常量 ----
 CF_DIB = 8
-CF_DIBV5 = 17
-CF_BITMAP = 2
 GMEM_MOVEABLE = 0x0002
 SW_RESTORE = 9
 SW_SHOW = 5
@@ -49,48 +52,24 @@ KEYEVENTF_KEYUP = 0x0002
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+GA_ROOT = 2
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
 
-WM_DESTROY = 0x0002
-WM_COMMAND = 0x0111
-WM_TIMER = 0x0113
-WM_RBUTTONUP = 0x0205
-WM_LBUTTONDBLCLK = 0x0203
-WM_USER = 0x0400
-WM_TRAYICON = WM_USER + 1
-
-NIM_ADD = 0
-NIM_MODIFY = 1
-NIM_DELETE = 2
-NIF_ICON = 0x0002
-NIF_MESSAGE = 0x0001
-NIF_TIP = 0x0004
-
-MF_STRING = 0x0000
-MF_SEPARATOR = 0x0800
-MF_CHECKED = 0x0008
-MF_UNCHECKED = 0x0000
-TPM_RIGHTBUTTON = 0x0002
-TPM_RETURNCMD = 0x0100
-
-IDM_TOGGLE_PAUSE = 1001
-IDM_CALIBRATE = 1002
-IDM_EXIT = 1003
-ID_TIMER_POLL = 1
-IDI_APPLICATION = 32512
-
-LRESULT = ctypes.c_ssize_t
+LRESULT = ctypes.c_ssize_t  # Python 3.13+ wintypes 无 LRESULT
 HGLOBAL = ctypes.c_void_p
 HICON = wintypes.HICON
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
-shell32 = ctypes.windll.shell32
 
 user32.OpenClipboard.argtypes = [wintypes.HWND]
 user32.OpenClipboard.restype = wintypes.BOOL
 user32.CloseClipboard.argtypes = []
 user32.CloseClipboard.restype = wintypes.BOOL
-user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
-user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+user32.EmptyClipboard.argtypes = []
+user32.EmptyClipboard.restype = wintypes.BOOL
+user32.SetClipboardData.argtypes = [wintypes.UINT, HGLOBAL]
+user32.SetClipboardData.restype = HGLOBAL
 user32.GetClipboardSequenceNumber.argtypes = []
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 user32.GetForegroundWindow.argtypes = []
@@ -109,6 +88,24 @@ user32.SetActiveWindow.argtypes = [wintypes.HWND]
 user32.SetActiveWindow.restype = wintypes.HWND
 user32.SetFocus.argtypes = [wintypes.HWND]
 user32.SetFocus.restype = wintypes.HWND
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+user32.SetWindowLongW.restype = ctypes.c_long
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
 user32.keybd_event.restype = None
 user32.mouse_event.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t]
@@ -117,25 +114,6 @@ user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.SetCursorPos.restype = wintypes.BOOL
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
-user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
-user32.LoadIconW.restype = HICON
-user32.CreatePopupMenu.argtypes = []
-user32.CreatePopupMenu.restype = wintypes.HMENU
-user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
-user32.AppendMenuW.restype = wintypes.BOOL
-user32.TrackPopupMenu.argtypes = [
-    wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.HWND, ctypes.c_void_p,
-]
-user32.TrackPopupMenu.restype = ctypes.c_int
-user32.DestroyMenu.argtypes = [wintypes.HMENU]
-user32.DestroyMenu.restype = wintypes.BOOL
-user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
-user32.SetTimer.restype = ctypes.c_size_t
-user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
-user32.KillTimer.restype = wintypes.BOOL
-user32.PostQuitMessage.argtypes = [ctypes.c_int]
-user32.PostQuitMessage.restype = None
 
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
@@ -147,54 +125,27 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
     wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
 ]
 kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+kernel32.GlobalAlloc.restype = HGLOBAL
+kernel32.GlobalLock.argtypes = [HGLOBAL]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [HGLOBAL]
+kernel32.GlobalUnlock.restype = wintypes.BOOL
 
-shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.c_void_p]
-shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
-
-class NOTIFYICONDATAW(ctypes.Structure):
+class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("hWnd", wintypes.HWND),
-        ("uID", wintypes.UINT),
-        ("uFlags", wintypes.UINT),
-        ("uCallbackMessage", wintypes.UINT),
-        ("hIcon", HICON),
-        ("szTip", wintypes.WCHAR * 128),
-        ("dwState", wintypes.DWORD),
-        ("dwStateMask", wintypes.DWORD),
-        ("szInfo", wintypes.WCHAR * 256),
-        ("uTimeout", wintypes.UINT),
-        ("szInfoTitle", wintypes.WCHAR * 64),
-        ("dwInfoFlags", wintypes.DWORD),
-        ("guidItem", ctypes.c_byte * 16),
-        ("hBalloonIcon", HICON),
-    ]
-
-
-class WNDCLASSW(ctypes.Structure):
-    _fields_ = [
-        ("style", wintypes.UINT),
-        ("lpfnWndProc", ctypes.c_void_p),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wintypes.HINSTANCE),
-        ("hIcon", HICON),
-        ("hCursor", wintypes.HCURSOR),
-        ("hbrBackground", wintypes.HBRUSH),
-        ("lpszMenuName", wintypes.LPCWSTR),
-        ("lpszClassName", wintypes.LPCWSTR),
-    ]
-
-
-class MSG(ctypes.Structure):
-    _fields_ = [
-        ("hwnd", wintypes.HWND),
-        ("message", wintypes.UINT),
-        ("wParam", wintypes.WPARAM),
-        ("lParam", wintypes.LPARAM),
-        ("time", wintypes.DWORD),
-        ("pt", wintypes.POINT),
+        ("biSize", wintypes.DWORD),
+        ("biWidth", ctypes.c_long),
+        ("biHeight", ctypes.c_long),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", ctypes.c_long),
+        ("biYPelsPerMeter", ctypes.c_long),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
     ]
 
 
@@ -202,12 +153,22 @@ STATE: dict[str, Any] = {
     "cfg": {},
     "paused": False,
     "busy": False,
-    "last_seq": 0,
-    "hwnd": None,
-    "tray": None,
-    "window_class_atom": None,
-    "hwnd_calibrate": None,
+    "root": None,
+    "overlay": None,
+    "canvas": None,
+    "drag_start": None,
+    "rect_id": None,
+    "win_start": None,
+    "pending_after_id": None,
 }
+
+# 悬浮按钮外观（简约浅色卡片）
+BTN_W, BTN_H = 150, 46
+BTN_BG = "#F4F7FB"
+BTN_EDGE = "#C7D2DE"
+BTN_TEXT = "#223042"
+BTN_ACCENT = "#2E7CF6"
+TRANSPARENT_KEY = "#010203"  # 窗口透明色键
 
 
 def enable_dpi_awareness() -> None:
@@ -256,13 +217,6 @@ def save_screenshot(image: Image.Image, cfg: dict[str, Any]) -> Path | None:
     path = target_dir / f"clip_{stamp}.png"
     image.save(path, format="PNG")
     return path
-
-
-def clipboard_has_image() -> bool:
-    for fmt in (CF_DIB, CF_DIBV5, CF_BITMAP):
-        if user32.IsClipboardFormatAvailable(fmt):
-            return True
-    return False
 
 
 def process_name(pid: int) -> str:
@@ -367,24 +321,45 @@ def click_at(x: int, y: int) -> None:
     user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
 
-def deliver_current_clipboard(cfg: dict[str, Any]) -> bool:
-    """把当前剪贴板图片投递到 WorkBuddy。返回是否发出。"""
-    image = None
-    for _ in range(10):
-        try:
-            image = ImageGrab.grabclipboard()
-            break
-        except Exception:
-            time.sleep(0.05)
-    if not isinstance(image, Image.Image):
-        print("[skip] 剪贴板没有可读图片", flush=True)
+def image_to_clipboard(image: Image.Image) -> bool:
+    """把 PIL 图片以 CF_DIB（32bpp BGRA，自下而上）写入剪贴板。"""
+    img = image.convert("RGBA")
+    width, height = img.size
+    flipped = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    pixels = bytearray(flipped.tobytes())  # RGBA
+    # RGBA -> BGRA
+    pixels[0::4], pixels[2::4] = pixels[2::4], pixels[0::4]
+    header = BITMAPINFOHEADER(
+        ctypes.sizeof(BITMAPINFOHEADER), width, height, 1, 32, 0,
+        len(pixels), 0, 0, 0, 0,
+    )
+    blob = bytes(header) + bytes(pixels)
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(blob))
+    if not handle:
         return False
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        kernel32.GlobalUnlock(handle)
+        return False
+    ctypes.memmove(ptr, blob, len(blob))
+    kernel32.GlobalUnlock(handle)
+    if not user32.OpenClipboard(None):
+        return False
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_DIB, handle):
+            return False
+        return True  # 成功后句柄归系统所有，不要 GlobalFree
+    finally:
+        user32.CloseClipboard()
 
+
+def deliver_image(image: Image.Image, cfg: dict[str, Any]) -> bool:
+    """把截图投递到 WorkBuddy。返回是否成功发出。"""
     hwnd = find_target_window(cfg)
     if not hwnd:
         print("[error] 没有找到 WorkBuddy 窗口，请确认它正在运行", flush=True)
         return False
-
     saved = save_screenshot(image, cfg)
     try:
         focus_window(hwnd)
@@ -396,56 +371,218 @@ def deliver_current_clipboard(cfg: dict[str, Any]) -> bool:
         if cfg.get("auto_send", True):
             time.sleep(max(0.05, float(cfg.get("send_delay", 0.45))))
             key_tap(VK_RETURN)
-            print(f"[ok] 已自动发送图片到 WorkBuddy，留档={saved}", flush=True)
+            print(f"[ok] 已发送截图到 WorkBuddy，留档={saved}", flush=True)
         else:
-            print(f"[ok] 已粘贴图片（未回车），留档={saved}", flush=True)
+            print(f"[ok] 已粘贴截图（未回车），留档={saved}", flush=True)
         return True
     except Exception as exc:
         print(f"[error] 投递失败: {exc}", file=sys.stderr, flush=True)
         return False
 
 
-def poll_clipboard() -> None:
-    if STATE["busy"] or STATE["paused"]:
+def capture_region(bbox: tuple[int, int, int, int]) -> None:
+    """截图 → 写剪贴板 → 投递（工作线程内执行，避免阻塞界面）"""
+    if STATE["busy"]:
         return
-    seq = user32.GetClipboardSequenceNumber()
-    if seq == STATE["last_seq"]:
-        return
-
-    cfg = STATE["cfg"]
-    STATE["last_seq"] = seq
-
-    if not clipboard_has_image():
-        print(f"[skip] 剪贴板新内容不是图片 (seq={seq})", flush=True)
-        return
-
-    # 等图片数据写完整；若期间又被改写则本次跳过，下一轮再处理
-    settle = max(0.0, float(cfg.get("image_settle", 0.25)))
-    if settle:
-        time.sleep(settle)
-    seq_now = user32.GetClipboardSequenceNumber()
-    if seq_now != seq:
-        STATE["last_seq"] = seq_now
-        return
-
     STATE["busy"] = True
     try:
-        deliver_current_clipboard(cfg)
+        x0, y0, x1, y1 = bbox
+        width, height = x1 - x0, y1 - y0
+        if width < 5 or height < 5:
+            print("[skip] 选区太小，已取消", flush=True)
+            return
+        time.sleep(0.15)  # 等遮罩窗口真正消失，避免把遮罩拍进去
+        try:
+            image = ImageGrab.grab(bbox=bbox)
+        except Exception as exc:
+            print(f"[error] 截图失败: {exc}", file=sys.stderr, flush=True)
+            return
+        if not isinstance(image, Image.Image):
+            print("[error] 截图未返回图片", file=sys.stderr, flush=True)
+            return
+        if not image_to_clipboard(image):
+            print("[error] 写入剪贴板失败", file=sys.stderr, flush=True)
+            return
+        deliver_image(image, STATE["cfg"])
     finally:
-        # 投递结束后重新对齐序列号，避免把自身动作误判为新图片
-        STATE["last_seq"] = user32.GetClipboardSequenceNumber()
-        cooldown = max(0.0, float(cfg.get("after_send_cooldown", 1.5)))
-        if cooldown:
-            time.sleep(cooldown)
-            STATE["last_seq"] = user32.GetClipboardSequenceNumber()
         STATE["busy"] = False
 
 
+def start_capture(bbox: tuple[int, int, int, int]) -> None:
+    """关闭遮罩后启动截图线程。"""
+    overlay = STATE.get("overlay")
+    if overlay is not None:
+        try:
+            overlay.destroy()
+        except Exception:
+            pass
+        STATE["overlay"] = None
+        STATE["canvas"] = None
+    threading.Thread(target=capture_region, args=(bbox,), daemon=True).start()
+
+
+def window_bbox_at(x: int, y: int, ignore_hwnd: int | None = None) -> tuple[int, int, int, int] | None:
+    """双击自动识别：取鼠标下窗口的根窗口边界。"""
+    point = wintypes.POINT(int(x), int(y))
+    target = user32.WindowFromPoint(point)
+    root = user32.GetAncestor(target, GA_ROOT) or target if target else None
+    if ignore_hwnd and root and root == ignore_hwnd:
+        # 遮罩本身挡住了命中测试：临时改为鼠标穿透，取下方真实窗口
+        style = user32.GetWindowLongW(ignore_hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(ignore_hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT)
+        try:
+            time.sleep(0.02)
+            target = user32.WindowFromPoint(point)
+            root = user32.GetAncestor(target, GA_ROOT) or target if target else None
+        finally:
+            user32.SetWindowLongW(ignore_hwnd, GWL_EXSTYLE, style)
+    if not root:
+        return None
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(root, ctypes.byref(rect)):
+        return None
+    screen_w = user32.GetSystemMetrics(0)
+    screen_h = user32.GetSystemMetrics(1)
+    left = max(0, rect.left)
+    top = max(0, rect.top)
+    right = min(screen_w, rect.right)
+    bottom = min(screen_h, rect.bottom)
+    if right - left < 5 or bottom - top < 5:
+        return None
+    return (left, top, right, bottom)
+
+
+def cancel_overlay() -> None:
+    overlay = STATE.get("overlay")
+    if overlay is not None:
+        try:
+            overlay.destroy()
+        except Exception:
+            pass
+    STATE["overlay"] = None
+    STATE["canvas"] = None
+    STATE["drag_start"] = None
+    STATE["rect_id"] = None
+
+
+def show_overlay() -> None:
+    if STATE["busy"] or STATE["paused"]:
+        print("[skip] 忙碌或已暂停", flush=True)
+        return
+    if STATE.get("overlay") is not None:
+        return
+    root = STATE["root"]
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+    overlay = tk.Toplevel(root)
+    overlay.overrideredirect(True)
+    overlay.attributes("-topmost", True)
+    overlay.attributes("-alpha", 0.28)
+    overlay.geometry(f"{screen_w}x{screen_h}+0+0")
+    overlay.configure(bg="#0B1220")
+    canvas = tk.Canvas(overlay, width=screen_w, height=screen_h, bg="#0B1220",
+                       highlightthickness=0, cursor="crosshair")
+    canvas.pack(fill="both", expand=True)
+    canvas.create_text(screen_w // 2, 34,
+                       text="按住左键圈选截图区域   ·   双击窗口自动识别   ·   右键取消",
+                       fill="#FFFFFF", font=("Microsoft YaHei UI", 14))
+    STATE["overlay"] = overlay
+    STATE["canvas"] = canvas
+    STATE["drag_start"] = None
+    STATE["rect_id"] = None
+
+    def on_press(event: tk.Event) -> None:
+        STATE["drag_start"] = (event.x, event.y)
+
+    def on_drag(event: tk.Event) -> None:
+        start = STATE.get("drag_start")
+        if not start:
+            return
+        x0, y0 = start
+        rect_id = STATE.get("rect_id")
+        if rect_id is None:
+            rect_id = canvas.create_rectangle(x0, y0, event.x, event.y,
+                                              outline="#FFFFFF", width=2,
+                                              stipple="gray50", fill="#3B82F6")
+            STATE["rect_id"] = rect_id
+        else:
+            canvas.coords(rect_id, x0, y0, event.x, event.y)
+
+    def on_release(event: tk.Event) -> None:
+        start = STATE.get("drag_start")
+        if not start:
+            return
+        x0, y0 = start
+        STATE["drag_start"] = None
+        bbox = (min(x0, event.x), min(y0, event.y),
+                max(x0, event.x), max(y0, event.y))
+        # 延后执行，若紧接着收到双击事件则取消
+        STATE["pending_after_id"] = overlay.after(
+            420, lambda: start_capture(bbox)
+        )
+
+    def on_double(event: tk.Event) -> None:
+        pending = STATE.get("pending_after_id")
+        if pending:
+            try:
+                overlay.after_cancel(pending)
+            except Exception:
+                pass
+        STATE["pending_after_id"] = None
+        # 临时隐藏遮罩，否则命中测试会落到遮罩自身
+        overlay.withdraw()
+        overlay.update_idletasks()
+        time.sleep(0.05)
+        bbox = window_bbox_at(event.x_root, event.y_root)
+        if bbox:
+            print(f"[ok] 自动识别窗口区域 {bbox}", flush=True)
+            start_capture(bbox)
+        else:
+            overlay.deiconify()
+            overlay.lift()
+            print("[skip] 未能识别窗口，请手动圈选", flush=True)
+
+    def on_cancel(_: tk.Event) -> None:
+        pending = STATE.get("pending_after_id")
+        if pending:
+            try:
+                overlay.after_cancel(pending)
+            except Exception:
+                pass
+        STATE["pending_after_id"] = None
+        cancel_overlay()
+        print("[skip] 已取消截图", flush=True)
+
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_drag)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    canvas.bind("<Double-Button-1>", on_double)
+    canvas.bind("<Button-3>", on_cancel)
+    canvas.bind("<Escape>", on_cancel)
+    canvas.focus_set()
+    overlay.lift()
+    print("[state] 圈选模式：左键拖拽圈选 / 双击窗口自动识别 / 右键取消", flush=True)
+
+
+def round_rect(canvas: tk.Canvas, x1: int, y1: int, x2: int, y2: int,
+               radius: int, **kwargs: Any) -> int:
+    """用平滑多边形近似圆角矩形。"""
+    points = [
+        x1 + radius, y1, x2 - radius, y1,
+        x2, y1, x2, y1 + radius,
+        x2, y2 - radius, x2, y2,
+        x2 - radius, y2, x1 + radius, y2,
+        x1, y2, x1, y2 - radius,
+        x1, y1 + radius, x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, **kwargs)
+
+
 def calibrate_input() -> None:
-    """让用户点击 WorkBuddy 输入框位置，保存坐标。用控制台提示 + 3 秒倒计时。"""
+    """通过悬浮按钮右键菜单校准输入位置：鼠标移到输入框后点按钮。"""
     hwnd = find_target_window(STATE["cfg"])
     if not hwnd:
-        print("[error] 没有找到 WorkBuddy 窗口", flush=True)
+        print("[error] 没有找到 WorkBuddy 窗口", file=sys.stderr, flush=True)
         return
     focus_window(hwnd)
     print("[calibrate] 3 秒后请把鼠标移到 WorkBuddy 输入框内并保持不动...", flush=True)
@@ -459,154 +596,106 @@ def calibrate_input() -> None:
         print(f"[calibrate] 已记录输入框坐标 ({point.x}, {point.y})", flush=True)
 
 
-def update_tray_tip() -> None:
-    tray = STATE.get("tray")
-    if not tray:
-        return
-    text = "剪贴板图片 → WorkBuddy（已暂停）" if STATE["paused"] else "剪贴板图片 → WorkBuddy（监听中）"
-    tray.szTip = text
-    shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(tray))
+def toggle_pause() -> None:
+    STATE["paused"] = not STATE["paused"]
+    print("[state] 已暂停" if STATE["paused"] else "[state] 已恢复", flush=True)
+    root = STATE.get("root")
+    if root is not None:
+        root.title("截图发送（已暂停）" if STATE["paused"] else "截图发送")
 
 
-def show_tray_menu() -> None:
-    hwnd = STATE["hwnd"]
-    menu = user32.CreatePopupMenu()
-    if not menu:
-        return
-    pause_label = "继续监听" if STATE["paused"] else "暂停监听"
-    user32.AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, pause_label)
-    user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-    user32.AppendMenuW(menu, MF_STRING, IDM_CALIBRATE, "校准输入框位置")
-    user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-    user32.AppendMenuW(menu, MF_STRING, IDM_EXIT, "退出")
-    point = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(point))
-    user32.SetForegroundWindow(hwnd)
-    cmd = user32.TrackPopupMenu(
-        menu, TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        int(point.x), int(point.y), 0, hwnd, None,
-    )
-    user32.DestroyMenu(menu)
-    if cmd == IDM_TOGGLE_PAUSE:
-        STATE["paused"] = not STATE["paused"]
-        STATE["last_seq"] = user32.GetClipboardSequenceNumber()
-        print("[state] 已暂停" if STATE["paused"] else "[state] 已恢复", flush=True)
-        update_tray_tip()
-    elif cmd == IDM_CALIBRATE:
-        threading.Thread(target=calibrate_input, daemon=True).start()
-    elif cmd == IDM_EXIT:
-        user32.PostMessageW(hwnd, WM_DESTROY, 0, 0)
+def show_button_menu(event: tk.Event) -> None:
+    root = STATE["root"]
+    menu = tk.Menu(root, tearoff=0)
+    menu.add_command(label="继续截图" if STATE["paused"] else "暂停截图", command=toggle_pause)
+    menu.add_separator()
+    menu.add_command(label="校准输入框位置", command=lambda: threading.Thread(
+        target=calibrate_input, daemon=True).start())
+    menu.add_separator()
+    menu.add_command(label="退出", command=root.destroy)
+    try:
+        menu.tk_popup(event.x_root, event.y_root)
+    finally:
+        menu.grab_release()
 
 
-WND_PROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+def build_button(root: tk.Tk) -> None:
+    cfg = STATE["cfg"]
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+    bx = cfg.get("button_x")
+    by = cfg.get("button_y")
+    if not isinstance(bx, int) or not isinstance(by, int):
+        bx, by = max(20, screen_w - BTN_W - 40), 120
+    bx = max(0, min(bx, screen_w - BTN_W))
+    by = max(0, min(by, screen_h - BTN_H))
 
+    root.geometry(f"{BTN_W}x{BTN_H}+{bx}+{by}")
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.configure(bg=TRANSPARENT_KEY)
+    try:
+        root.attributes("-transparentcolor", TRANSPARENT_KEY)
+    except Exception:
+        root.configure(bg=BTN_BG)
 
-def wnd_proc(hwnd: int, msg: int, wparam: int, lparam: int) -> int:
-    if msg == WM_TRAYICON:
-        event = lparam & 0xFFFF
-        if event in (WM_RBUTTONUP, WM_LBUTTONDBLCLK):
-            show_tray_menu()
-        return 0
-    if msg == WM_TIMER:
-        if wparam == ID_TIMER_POLL:
-            threading.Thread(target=poll_clipboard, daemon=True).start()
-        return 0
-    if msg == WM_DESTROY:
-        tray = STATE.get("tray")
-        if tray:
-            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(tray))
-        user32.KillTimer(hwnd, ID_TIMER_POLL)
-        user32.PostQuitMessage(0)
-        return 0
-    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+    canvas = tk.Canvas(root, width=BTN_W, height=BTN_H, bg=TRANSPARENT_KEY,
+                       highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+    round_rect(canvas, 3, 3, BTN_W - 3, BTN_H - 3, 12,
+               fill=BTN_BG, outline=BTN_EDGE, width=2)
+    # 简约“相机/截取”图标
+    canvas.create_rectangle(14, 15, 32, 30, outline=BTN_ACCENT, width=2)
+    canvas.create_polygon([18, 15, 21, 11, 26, 11, 29, 15],
+                          outline=BTN_ACCENT, fill="")
+    canvas.create_oval(21, 19, 26, 24, outline=BTN_ACCENT, width=2)
+    canvas.create_text(41, BTN_H // 2, anchor="w", text="截图 → 发送",
+                       fill=BTN_TEXT, font=("Microsoft YaHei UI", 12, "bold"))
 
+    drag: dict[str, tuple[int, int] | bool] = {"offset": (0, 0), "moved": False}
 
-user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.DefWindowProcW.restype = LRESULT
-user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.PostMessageW.restype = wintypes.BOOL
-user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
-user32.RegisterClassW.restype = wintypes.ATOM
-user32.CreateWindowExW.argtypes = [
-    wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
-    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-    wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
-]
-user32.CreateWindowExW.restype = wintypes.HWND
-user32.GetMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
-user32.GetMessageW.restype = wintypes.BOOL
-user32.TranslateMessage.argtypes = [ctypes.POINTER(MSG)]
-user32.TranslateMessage.restype = wintypes.BOOL
-user32.DispatchMessageW.argtypes = [ctypes.POINTER(MSG)]
-user32.DispatchMessageW.restype = LRESULT
+    def on_press(event: tk.Event) -> None:
+        drag["offset"] = (event.x, event.y)
+        drag["moved"] = False
 
+    def on_drag(event: tk.Event) -> None:
+        ox, oy = drag["offset"]  # type: ignore[misc]
+        nx = root.winfo_x() + event.x - ox
+        ny = root.winfo_y() + event.y - oy
+        if abs(event.x - ox) + abs(event.y - oy) > 3:
+            drag["moved"] = True
+        root.geometry(f"+{nx}+{ny}")
 
-def run_tray_loop() -> int:
-    cfg = load_config()
-    STATE["cfg"] = cfg
-    STATE["last_seq"] = user32.GetClipboardSequenceNumber()
+    def on_release(event: tk.Event) -> None:
+        if drag["moved"]:
+            cfg["button_x"] = int(root.winfo_x())
+            cfg["button_y"] = int(root.winfo_y())
+            save_config(cfg)
+            return
+        show_overlay()
 
-    hinstance = kernel32.GetModuleHandleW(None)
-    wc = WNDCLASSW()
-    wc.style = 0
-    wc.lpfnWndProc = ctypes.cast(WND_PROC(wnd_proc), ctypes.c_void_p)
-    wc.cbClsExtra = 0
-    wc.cbWndExtra = 0
-    wc.hInstance = hinstance
-    wc.hIcon = None
-    wc.hCursor = None
-    wc.hbrBackground = None
-    wc.lpszMenuName = None
-    wc.lpszClassName = "ClipboardToWorkBuddyTray"
-    atom = user32.RegisterClassW(ctypes.byref(wc))
-    if not atom and ctypes.get_last_error() != 1410:  # ERROR_CLASS_ALREADY_EXISTS
-        print("[error] 注册窗口类失败", file=sys.stderr, flush=True)
-        return 1
-
-    hwnd = user32.CreateWindowExW(
-        0, "ClipboardToWorkBuddyTray", "ClipboardToWorkBuddy", 0,
-        0, 0, 0, 0, None, None, hinstance, None,
-    )
-    if not hwnd:
-        print("[error] 创建隐藏窗口失败", file=sys.stderr, flush=True)
-        return 1
-    STATE["hwnd"] = hwnd
-
-    icon = user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION))
-    tray = NOTIFYICONDATAW()
-    tray.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-    tray.hWnd = hwnd
-    tray.uID = 1
-    tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP
-    tray.uCallbackMessage = WM_TRAYICON
-    tray.hIcon = icon
-    tray.szTip = "剪贴板图片 → WorkBuddy（监听中）"
-    if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(tray)):
-        print("[error] 创建托盘图标失败", file=sys.stderr, flush=True)
-        return 1
-    STATE["tray"] = tray
-
-    interval = int(cfg.get("poll_interval_ms", 400))
-    interval = max(100, min(interval, 5000))
-    user32.SetTimer(hwnd, ID_TIMER_POLL, interval, None)
-
-    print("剪贴板图片监听已启动：截图/复制图片后会自动粘贴并发送到 WorkBuddy。", flush=True)
-    print("托盘图标右键：暂停监听 / 校准输入框 / 退出。", flush=True)
-
-    msg = MSG()
-    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-        user32.TranslateMessage(ctypes.byref(msg))
-        user32.DispatchMessageW(ctypes.byref(msg))
-    return 0
-
-
-kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+    canvas.bind("<ButtonPress-1>", on_press)
+    canvas.bind("<B1-Motion>", on_drag)
+    canvas.bind("<ButtonRelease-1>", on_release)
+    canvas.bind("<Button-3>", show_button_menu)
 
 
 def main() -> int:
     enable_dpi_awareness()
-    return run_tray_loop()
+    if sys.platform != "win32":
+        print("[error] 本工具仅支持 Windows", file=sys.stderr, flush=True)
+        return 1
+    cfg = load_config()
+    STATE["cfg"] = cfg
+    root = tk.Tk()
+    root.title("截图发送")
+    STATE["root"] = root
+    build_button(root)
+    print("桌面悬浮按钮已启动：左键点击 → 拖拽圈选 → 自动发送到 WorkBuddy。", flush=True)
+    print("双击目标窗口可自动识别边界；右键按钮可暂停/校准/退出。", flush=True)
+    root.mainloop()
+    cancel_overlay()
+    return 0
 
 
 if __name__ == "__main__":
