@@ -1,68 +1,69 @@
 ---
 name: clipboard-screenshot-sender
-description: This skill should be used when the user wants to set up or use a "screenshot auto-delivery" tool on Windows — a tray-resident background program that watches the clipboard and automatically pastes+send any newly copied image into the current WorkBuddy chat input box, so the user only needs to press a screenshot hotkey (e.g. Win+Shift+S) and the image is sent for AI to answer. Trigger words: 截图自动发送, 剪贴板投递, 一键截图问答, screenshot auto send, clipboard watcher, 托盘常驻截图工具.
+description: This skill should be used when the user wants a Windows desktop floating-button tool that captures a screen region with the mouse and auto-sends it into the current WorkBuddy chat — no keyboard steps required. Click the always-on-top button, drag to marquee-select an area (or double-click a window to auto-detect its bounds), and the screenshot is pasted and sent automatically. Trigger words: 截图自动发送, 悬浮按钮截图, 框选截图发送, 不用键盘截图, 桌面截图按钮, screenshot auto send, mouse region capture.
 agent_created: true
 ---
 
-# Clipboard Screenshot Sender（截图自动投递）
+# Clipboard Screenshot Sender（桌面悬浮按钮 · 鼠标圈选截图）
 
 ## Overview
 
-A Windows tray-resident Python tool (`scripts/screenshot_qa.py`, ~600 lines, pure ctypes + Pillow, no GUI framework) that watches the clipboard. When a **new image** appears in the clipboard (from any screenshot tool or file copy), it automatically:
+A Windows desktop tool (`scripts/screenshot_qa.py`, tkinter + ctypes + Pillow) that puts a small always-on-top rounded button on the desktop. **No keyboard input is needed** for the whole flow:
 
-1. finds the WorkBuddy window (by process name / title hint),
-2. brings it to the foreground and pastes with simulated `Ctrl+V`,
-3. presses Enter to send (configurable).
+1. Left-click the button → full-screen translucent marquee overlay appears.
+2. Drag with the mouse to select a region (or double-click a target window to auto-detect its bounds).
+3. The screenshot is written to the clipboard as CF_DIB, WorkBuddy is activated, simulated `Ctrl+V` pastes it, and Enter sends it (configurable).
 
-Recognition and answering are done by the current WorkBuddy session itself — **no API key, no model calls**. The user workflow becomes: screenshot → (nothing else) → the question appears in the chat.
+The current WorkBuddy session performs recognition and answering — **no API key, no model calls**. This skill is the mouse-only evolution of the earlier clipboard-polling version; the user explicitly requires a desktop button and mouse region selection instead of a hotkey.
 
 ## Quick Start (installation & launch)
 
-1. Requirements: Windows 10/11, Python 3.10+, `Pillow>=10.0.0` (see `scripts/requirements.txt`). No admin rights needed.
+1. Requirements: Windows 10/11, Python 3.10+, `Pillow>=10.0.0` (see `scripts/requirements.txt`); tkinter comes with Python. No admin rights needed.
 2. Install dependency: `py -3 -m pip install -r scripts/requirements.txt`
-3. Copy `scripts/` to any local folder, optionally copy `config.example.json` to `config.json` next to the script.
-4. Launch via `scripts/run.bat` (or `py -3 screenshot_qa.py`). A tray icon appears (bottom-right, may be under hidden icons).
+3. Copy `scripts/` to a local folder; optionally copy `config.example.json` to `config.json` next to the script.
+4. Launch via `scripts/run.bat` (or `py -3 screenshot_qa.py`). A 150x46 light rounded button labeled "截图 → 发送" appears on the desktop, draggable and position-persistent.
 5. Ensure WorkBuddy is running and logged in.
 
-Usage flow: user takes any screenshot → within ~0.4 s the tool activates WorkBuddy, pastes, and sends.
+Usage: click the button → drag over the area (or double-click a window) → the image appears in WorkBuddy chat and is sent. Right-click the overlay cancels; right-click the button opens its menu.
 
-## Tray menu
+## Button right-click menu
 
-- **暂停监听 / 继续监听** — pause auto-send (e.g. when copying images for other work).
-- **校准输入框位置** — 3 s countdown, then records mouse coordinates as the input-box position; use if paste does not land in the input box.
+- **暂停截图 / 继续截图** — temporarily disable the button.
+- **校准输入框位置** — 3 s countdown, then records mouse position as input-box coordinates; use if paste does not land in the input box.
 - **退出** — stop the program.
 
 ## Configuration
 
-Copy `scripts/config.example.json` to `config.json` beside the script. Defaults work without a config file. Key fields:
+Copy `scripts/config.example.json` to `config.json` beside the script. Defaults work without a config file.
 
 | field | default | meaning |
 | --- | --- | --- |
 | `auto_send` | `true` | `true`: paste then auto-Enter; `false`: paste only. |
-| `poll_interval_ms` | `400` | clipboard polling interval (ms). |
-| `image_settle` | `0.25` | seconds to wait for image data to finish writing. |
-| `after_send_cooldown` | `1.5` | cooldown after sending; clipboard changes are ignored, prevents self-trigger loops. |
-| `paste_delay` / `send_delay` | `0.35` / `0.45` | delays (s) before paste / before Enter after window activation. |
-| `save_dir` | `screenshots` | archive every delivered image locally; `""` disables. |
-| `input_click` | `null` | optional `[x, y]` input-box coordinates; calibrate via tray menu otherwise. |
+| `paste_delay` / `send_delay` | `0.35` / `0.45` | delays (s) before paste / before Enter. |
+| `save_dir` | `screenshots` | archive every captured image locally; `""` disables. |
+| `input_click` | `null` | optional `[x, y]` input-box coordinates; calibrate via button menu. |
+| `button_x` / `button_y` | `null` | floating button position; dragging the button saves it automatically. |
 | `target_process` / `target_title_hint` | `WorkBuddy-app.exe` / `WorkBuddy` | how the WorkBuddy window is located. |
 
 ## How it works (implementation notes for troubleshooting)
 
-- Clipboard polling via `GetClipboardSequenceNumber` + `OpenClipboard`/`GetClipboardData(CF_DIB/CF_DIBV5)`; images are parsed with Pillow (`ImageGrab`-independent DIB decoding). Text/file copies are ignored.
-- Window location: `EnumWindows` → match `target_process` via `QueryFullProcessImageNameW`, fallback to title hint. `SetForegroundWindow` + simulated `SendInput` for paste, `keybd_event` for Enter.
-- Deduplication: last sequence number + busy flag + post-send cooldown ensure each image is delivered once and the tool's own paste does not re-trigger.
-- Tray: native `NOTIFYICONDATAW` (no tkinter needed). Python 3.13+ compatibility note: `wintypes.LRESULT` no longer exists — the script uses `ctypes.c_ssize_t` for LRESULT and `c_void_p` for HGLOBAL; keep these when patching.
-- Console prints `[ok]` / `[skip]` / `[error]` lines for verifying the pipeline.
+- Floating button: tkinter `Tk` with `overrideredirect(True)`, `-topmost`, and `-transparentcolor` key for rounded corners; canvas draws the pill and a camera icon; press/drag/release distinguishes moving the button from clicking it.
+- Marquee overlay: `Toplevel` full-screen with alpha ~0.28; `ButtonPress-1`/`B1-Motion`/`ButtonRelease-1` draw the selection rect. A 420 ms deferred capture lets `Double-Button-1` cancel a stray first-click capture.
+- Auto window bounds: double-click temporarily hides the overlay so `WindowFromPoint` + `GetAncestor(GA_ROOT)` hit the real window beneath, then `GetWindowRect` supplies the bbox.
+- Screenshot → clipboard: PIL `ImageGrab.grab(bbox)` → RGBA flipped bottom-up → BGRA → `BITMAPINFOHEADER` (32 bpp BI_RGB) → `GlobalAlloc`/`GlobalLock` → `SetClipboardData(CF_DIB)`. Do not free the global handle after a successful `SetClipboardData`.
+- Delivery: `EnumWindows` → match process name via `QueryFullProcessImageNameW` (title hint fallback) → `SetForegroundWindow` + AttachThreadInput → simulated `Ctrl+V` via `keybd_event` → Enter.
+- Python 3.13+ note: `wintypes.LRESULT` no longer exists — script uses `ctypes.c_ssize_t` for LRESULT and `c_void_p` for HGLOBAL; preserve this when patching.
+- Console prints `[ok]` / `[skip]` / `[error]` lines for diagnosing the pipeline.
 
 ## Known limitations & safety
 
-- UI-level automation: if the WorkBuddy UI changes, or focus lands elsewhere, recalibrate the input box or raise `paste_delay`.
-- The tool steals focus and presses Enter: pause it via the tray menu before typing elsewhere while copying images. Any image copied (including sensitive ones) goes to the current WorkBuddy chat.
-- Paste appends to unsent draft text in the input box.
+- UI-level automation: if the WorkBuddy UI changes or focus lands elsewhere, recalibrate the input box or raise `paste_delay`.
+- Double-click auto-detect depends on the target window's own bounds; borderless/custom windows may need manual marquee selection.
+- The tool steals focus and presses Enter: use the pause menu if you need the desktop for other work.
+- Captured images are archived to `save_dir` by default — set `""` if screenshots may contain sensitive content.
 - Auto-start: place a shortcut to `run.bat` in `shell:startup` if wanted (not done by default).
 
 ## References
 
-- `references/README.md` — the full user-facing documentation (功能范围、交互流程、权限说明、配置表、已知限制). Load when the user asks detailed usage questions.
-- `scripts/` — the deployable tool itself: `screenshot_qa.py` (main program), `run.bat` (launcher), `requirements.txt`, `config.example.json`.
+- `references/README.md` — full user-facing doc (功能范围、交互流程、权限、配置表、限制). Load when the user asks detailed usage questions.
+- `scripts/` — deployable tool: `screenshot_qa.py` (main), `run.bat` (launcher), `requirements.txt`, `config.example.json`.
